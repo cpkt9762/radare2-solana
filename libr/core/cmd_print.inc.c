@@ -2645,11 +2645,10 @@ err_args:
 /* In this function, most of the buffers have 4 times
  * the required length. This is because we supports colours,
  * that are 4 chars long. */
-#define append(x, y) \
-	if (x && y) { \
-		strcat (x, y); \
-		x += strlen (y); \
-	}
+#define append_both(x) do { \
+		r_strbuf_append (sbytes, (x)); \
+		r_strbuf_append (schars, (x)); \
+	} while (0)
 static void annotated_hexdump(RCore *core, const char *str, int len) {
 	R_RETURN_IF_FAIL (core);
 	if (!str || len < 1) {
@@ -2664,8 +2663,8 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 	const ut8 *buf = core->block;
 	ut64 addr = core->addr;
 	int color_idx = 0;
-	char *bytes, *chars;
-	char *ebytes, *echars; // They'll walk over the vars above
+	RStrBuf *sbytes = r_strbuf_new ("");
+	RStrBuf *schars = r_strbuf_new ("");
 	ut64 fend = UT64_MAX;
 	int i, j, low, max, here, rows;
 	bool marks = false, setcolor = true, hascolor = false;
@@ -2685,7 +2684,6 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 		compact = core->print->flags & R_PRINT_FLAGS_COMPACT;
 	}
 	char *format = compact? " %X %X": " %X %X ";
-	int step = compact? 4: 5;
 
 	// Adjust the number of columns
 	if (nb_cols < 1) {
@@ -2693,87 +2691,72 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 	}
 	nb_cols -= (nb_cols % 2); // nb_cols should be even
 	if (nb_cols < 1) {
-		return;
+		goto cleanup;
 	}
 
 	nb_cons_cols = 12 + nb_cols * 2 + (nb_cols / 2);
 	nb_cons_cols += 17;
 	rows = len / nb_cols;
 
-	chars = calloc (nb_cols * 40, sizeof (char));
-	if (!chars) {
-		goto err_chars;
-	}
 	note = calloc (nb_cols, sizeof (char *));
 	if (!note) {
-		goto err_note;
+		goto cleanup;
 	}
-	size_t bytes_size = (64 + nb_cons_cols * 40);
-	bytes = calloc (bytes_size, 1);
-	if (!bytes) {
-		goto err_bytes;
-	}
-#if 1
+
 	char addrpad[32];
 	int addrpadlen = snprintf (addrpad, 0, "%08" PFMT64x, addr) - 8;
 	if (addrpadlen > 0) {
 		memset (addrpad, ' ', addrpadlen);
 		addrpad[addrpadlen] = 0;
-		r_str_ncpy (bytes, addrpad, bytes_size);
+		r_strbuf_append (sbytes, addrpad);
 	} else {
 		*addrpad = 0;
 		addrpadlen = 0;
 	}
 	if (show_offset) {
-		r_str_ncpy (bytes + addrpadlen, "- offset -  ", bytes_size - addrpadlen);
+		r_strbuf_append (sbytes, "- offset -  ");
 	}
-#endif
-	j = strlen (bytes);
 	for (i = 0; i < nb_cols; i += 2) {
-		snprintf (bytes + j, bytes_size - j, format, (i & 0xf), (i + 1) & 0xf);
-		j += step;
+		r_strbuf_appendf (sbytes, format, (i & 0xf), (i + 1) & 0xf);
 	}
 	if (!compact) {
-		j--;
+		// trim last space
+		int slen = r_strbuf_length (sbytes);
+		if (slen > 0) {
+			r_strbuf_slice (sbytes, 0, slen - 1);
+		}
 	}
-	r_str_ncpy (bytes + j, "     ", bytes_size - j);
-	j += 2;
+	r_strbuf_append (sbytes, "  ");
 	for (i = 0; i < nb_cols; i++) {
-		snprintf (bytes + j + i, bytes_size - j - i, "%0X", i % 17);
+		r_strbuf_appendf (sbytes, "%0X", i % 17);
 	}
 	if (usecolor) {
-		r_cons_print (core->cons, Color_GREEN);
-		r_cons_print (core->cons, bytes);
-		r_cons_print (core->cons, Color_RESET);
+		r_cons_printf (core->cons, "%s%s%s", Color_GREEN, r_strbuf_get (sbytes), Color_RESET);
 	} else {
-		r_cons_print (core->cons, bytes);
+		r_cons_print (core->cons, r_strbuf_get (sbytes));
 	}
 	r_cons_newline (core->cons);
 
 	// hexdump
 	for (i = 0; i < rows; i++) {
-		bytes[0] = '\0';
-		chars[0] = '\0';
-		ebytes = bytes;
-		echars = chars;
+		r_strbuf_set (sbytes, "");
+		r_strbuf_set (schars, "");
 		ut64 ea = addr;
 		if (core->print->pava) {
 			r_io_p2v (core->io, addr, &ea);
 		}
 		if (usecolor) {
-			append (ebytes, core->cons->context->pal.addr);
+			r_strbuf_append (sbytes, core->cons->context->pal.addr);
 		}
 		if (show_section) {
 			const char *name = r_core_get_section_name (core, ea);
-			char *s = r_str_newf ("%20s ", name);
-			append (ebytes, s);
-			free (s);
+			r_strbuf_appendf (sbytes, "%20s ", name);
 		}
-		ebytes += snprintf (ebytes, 20, "0x%08" PFMT64x, ea);
+		r_strbuf_appendf (sbytes, "0x%08" PFMT64x, ea);
 		if (usecolor) {
-			append (ebytes, Color_RESET);
+			r_strbuf_append (sbytes, Color_RESET);
 		}
-		append (ebytes, (col == 1)? " |": "  ");
+		r_strbuf_append (sbytes, (col == 1)? " |": "  ");
 		bool hadflag = false;
 		for (j = 0; j < nb_cols; j++) {
 			setcolor = true;
@@ -2787,13 +2770,9 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 				r_core_cmd_callf (core, "pfs %s", meta->str);
 				r_core_cmdf (core, "pf %s @ 0x%08" PFMT64x, meta->str, meta_node->start);
 				if (usecolor) {
-					append (ebytes, Color_INVERT);
-					append (echars, Color_INVERT);
+					append_both (Color_INVERT);
 				}
 				hadflag = true;
-			}
-			if (meta) {
-				meta = NULL;
 			}
 			// collect comments
 			const char *comment = r_meta_get_string (core->anal, R_META_TYPE_COMMENT, addr + j);
@@ -2897,8 +2876,7 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 				}
 				if (flagaddr == addr + j) {
 					if (usecolor) {
-						append (ebytes, Color_INVERT);
-						append (echars, Color_INVERT);
+						append_both (Color_INVERT);
 					}
 					hadflag = true;
 				}
@@ -2919,29 +2897,22 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 				if (!setcolor) {
 					const char *bytecolor = r_print_byte_color (core->print, addr + j, ch);
 					if (bytecolor) {
-						append (ebytes, bytecolor);
-						append (echars, bytecolor);
+						append_both (bytecolor);
 						hascolor = true;
 					}
 				} else if (!hascolor) {
 					hascolor = true;
-					const char *curcolor = NULL;
-					if (curflag) {
-						const char *fimcolor = r_flag_item_set_color (core->flags, curflag, NULL);
-						if (fimcolor) {
-							curcolor = fimcolor;
-						}
-					}
+					const char *curcolor = curflag
+						? r_flag_item_set_color (core->flags, curflag, NULL)
+						: NULL;
 					if (curcolor) {
 						char *ansicolor = r_cons_pal_parse (core->cons, curcolor, NULL);
 						if (ansicolor) {
-							append (ebytes, ansicolor);
-							append (echars, ansicolor);
+							append_both (ansicolor);
 							free (ansicolor);
 						}
-					} else { // Use "random" colours
-						append (ebytes, colors[color_idx]);
-						append (echars, colors[color_idx]);
+					} else {
+						append_both (colors[color_idx]);
 					}
 				}
 			}
@@ -2954,71 +2925,45 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 				low = max = core->print->cur;
 			}
 			if (core->print->cur_enabled) {
-				if (low == max) {
-					if (low == here) {
-						if (html || !usecolor) {
-							append (ebytes, "[");
-							append (echars, "[");
-						} else {
-							append (echars, Color_INVERT);
-							append (ebytes, Color_INVERT);
-						}
-					}
-				} else {
-					if (here >= low && here < max) {
-						if (html || !usecolor) {
-							append (ebytes, "[");
-							append (echars, "[");
-						} else {
-							if (usecolor) {
-								append (ebytes, Color_INVERT);
-								append (echars, Color_INVERT);
-							}
-						}
+				bool incur = (low == max)? (low == here): (here >= low && here < max);
+				if (incur) {
+					if (html || !usecolor) {
+						append_both ("[");
+					} else {
+						append_both (Color_INVERT);
 					}
 				}
 			}
-			r_hex_from_byte (ebytes, ch & 0xff);
-			ebytes[2] = 0;
-			ebytes += strlen (ebytes);
-			if (hadflag) {
-				if (usecolor) {
-					append (ebytes, Color_INVERT_RESET);
-					append (echars, Color_INVERT_RESET);
-				}
+			r_strbuf_appendf (sbytes, "%02x", ch & 0xff);
+			if (hadflag && usecolor) {
+				append_both (Color_INVERT_RESET);
 				hadflag = false;
 			}
-			*echars++ = IS_PRINTABLE (ch)? ch: '.';
-			*echars = 0;
+			const char pch = IS_PRINTABLE (ch)? ch: '.';
+			r_strbuf_append_n (schars, &pch, 1);
 			if (core->print->cur_enabled && max == here) {
 				if (!html && usecolor) {
-					append (ebytes, Color_RESET);
-					append (echars, Color_RESET);
+					append_both (Color_RESET);
 				}
 				hascolor = false;
 			}
-
 			if (j < (nb_cols - 1) && (j % 2) && !compact) {
-				append (ebytes, " ");
+				r_strbuf_append_n (sbytes, " ", 1);
 			}
-
 			if (fend != UT64_MAX && fend == addr + j + 1) {
 				if (!html && usecolor) {
-					append (ebytes, Color_RESET);
-					append (echars, Color_RESET);
+					append_both (Color_RESET);
 				}
 				fend = UT64_MAX;
 				hascolor = false;
 			}
 		}
 		if (!html && usecolor) {
-			append (ebytes, Color_RESET);
-			append (echars, Color_RESET);
+			append_both (Color_RESET);
 		}
-		append (ebytes, (col == 1)? "| ": (col == 2)? " |"
-							: "  ");
+		r_strbuf_append (sbytes, (col == 1)? "| ": (col == 2)? " |": "  ");
 		if (col == 2) {
-			append (echars, "|");
+			r_strbuf_append (schars, "|");
 		}
 
 		if (marks) { // show comments and flags
@@ -3056,8 +3001,8 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 			marks = false;
 			free (out);
 		}
-		r_cons_print (core->cons, bytes);
-		r_cons_print (core->cons, chars);
+		r_cons_print (core->cons, r_strbuf_get (sbytes));
+		r_cons_print (core->cons, r_strbuf_get (schars));
 
 		if (core->print->use_comments) {
 			for (j = 0; j < nb_cols; j++) {
@@ -3073,16 +3018,15 @@ static void annotated_hexdump(RCore *core, const char *str, int len) {
 		addr += nb_cols;
 	}
 
-	free (bytes);
-err_bytes:
 	free (note);
-err_note:
-	free (chars);
-err_chars:
+cleanup:
+	r_strbuf_free (sbytes);
+	r_strbuf_free (schars);
 	for (i = 0; i < R_ARRAY_SIZE (colors); i++) {
 		R_FREE (colors[i]);
 	}
 }
+#undef append_both
 
 R_API void r_core_print_examine(RCore *core, const char *str) {
 	char cmd[128], *p;
@@ -4210,7 +4154,9 @@ static char *cmd_print_hash_incremental(RCore *core, const char *algo, ut64 addr
 	while (remaining > 0 && !r_cons_is_breaked (core->cons)) {
 		if (r_cons_is_breaked (core->cons)) {
 			R_LOG_INFO ("Interrupted");
+			free (buf);
 			r_muta_session_free (ms);
+			r_cons_break_pop (core->cons);
 			return NULL;
 		}
 		ut64 toread = R_MIN (remaining, chunksize);
@@ -4224,11 +4170,8 @@ static char *cmd_print_hash_incremental(RCore *core, const char *algo, ut64 addr
 	r_muta_session_end (ms, NULL, 0);
 	int outlen = 0;
 	ut8 *output = r_muta_session_get_output (ms, &outlen);
-	char *result = NULL;
-	if (output && outlen > 0) {
-		result = r_hex_bin2strdup (output, outlen);
-		free (output);
-	}
+	char *result = (output && outlen > 0)? r_hex_bin2strdup (output, outlen): NULL;
+	free (output);
 	r_muta_session_free (ms);
 	return result;
 }
@@ -5068,7 +5011,7 @@ static void cmd_print_bars(RCore *core, const char *input) {
 			}
 		}
 	}
-	blocksize = (blocksize > 0)? (totalsize / blocksize): (core->blocksize);
+	blocksize = (blocksize > 0)? (totalsize / blocksize): core->blocksize;
 	if (blocksize < 1) {
 		R_LOG_ERROR ("Invalid block size: %d", (int)blocksize);
 		goto beach;
@@ -5187,54 +5130,68 @@ static void cmd_print_bars(RCore *core, const char *input) {
 					ptr[i] = 256 * k / blocksize;
 				}
 			}
-			r_print_columns (core->print, ptr, nblocks, 14);
+			char *s = r_print_columns (core->print, ptr, nblocks, 14);
+			r_cons_print (core->cons, s);
+			free (s);
 			free (p);
 		}
 		break;
 		case 'e': // "p=e"
-		{
-			ut8 *p;
-			int i = 0;
+			{
+				ut8 *p;
+				int i = 0;
+				ptr = calloc (1, nblocks);
+				if (!ptr) {
+					goto beach;
+				}
+				p = malloc (blocksize);
+				if (!p) {
+					R_FREE (ptr);
+					goto beach;
+				}
+				for (i = 0; i < nblocks; i++) {
+					ut64 off = from + (blocksize *(i + skipblocks));
+					r_io_read_at (core->io, off, p, blocksize);
+					ptr[i] = (ut8) (255 * cmd_print_entropy (core, p, blocksize));
+				}
+				free (p);
+				char *s = r_print_columns (core->print, ptr, nblocks, 14);
+				r_cons_print (core->cons, s);
+				free (s);
+			}
+			break;
+		case ' ':
+		case 0:
 			ptr = calloc (1, nblocks);
-			if (!ptr) {
-				goto beach;
+			if (ptr) {
+				r_io_read_at (core->io, from, ptr, nblocks);
+				char *s = r_print_columns (core->print, ptr, nblocks, 14);
+				r_cons_print (core->cons, s);
+				free (s);
 			}
-			p = malloc (blocksize);
-			if (!p) {
-				R_FREE (ptr);
-				goto beach;
-			}
-			for (i = 0; i < nblocks; i++) {
-				ut64 off = from + (blocksize *(i + skipblocks));
-				r_io_read_at (core->io, off, p, blocksize);
-				ptr[i] = (ut8) (255 * cmd_print_entropy (core, p, blocksize));
-			}
-			free (p);
-			r_print_columns (core->print, ptr, nblocks, 14);
-		}
-		break;
+			break;
 		default:
-			r_print_columns (core->print, ptr, nblocks, 14);
+			r_core_return_invalid_command (core, "p==", submode);
 			break;
 		}
 		break;
 	case '2': // "p=2"
-	{
-		short *word = (short *)core->block;
-		int i, words = core->blocksize / 2;
-		int step = r_num_math (core->num, input + 2);
-		ut64 oldword = 0;
-		for (i = 0; i < words; i++) {
-			ut64 word64 = word[i] + ST16_MAX;
-			r_cons_printf (core->cons, "0x%08" PFMT64x " %8d  ", core->addr + (i * 2), word[i]);
-			r_print_progressbar (core->print, word64 * 100 / UT16_MAX, 60, NULL);
-			r_cons_printf (core->cons, " %" PFMT64d, word64 - oldword);
-			oldword = word64;
-			r_cons_newline (core->cons);
-			i += step;
+		{
+			short *word = (short *)core->block;
+			int i, words = core->blocksize / 2;
+			int step = r_num_math (core->num, input + 2);
+			ut64 oldword = 0;
+			for (i = 0; i < words; i++) {
+				ut64 word64 = word[i] + ST16_MAX;
+				r_cons_printf (core->cons, "0x%08" PFMT64x " %8d  ", core->addr + (i * 2), word[i]);
+				r_print_progressbar (core->print, word64 * 100 / UT16_MAX, 60, NULL);
+				r_cons_printf (core->cons, " %" PFMT64d, word64 - oldword);
+				oldword = word64;
+				r_cons_newline (core->cons);
+				i += step;
+			}
 		}
-	}
-	break;
+		break;
 	case 'd': // "p=d"
 		ptr = NULL;
 		if (input[2]) {
@@ -5293,27 +5250,26 @@ static void cmd_print_bars(RCore *core, const char *input) {
 		}
 		break;
 	case 'e': // "p=e" entropy
-	{
-		ut8 *p;
-		int i = 0;
-		ptr = calloc (1, nblocks);
-		if (!ptr) {
-			goto beach;
+		{
+			int i = 0;
+			ptr = calloc (1, nblocks);
+			if (!ptr) {
+				goto beach;
+			}
+			ut8 *p = malloc (blocksize);
+			if (!p) {
+				R_FREE (ptr);
+				goto beach;
+			}
+			for (i = 0; i < nblocks; i++) {
+				ut64 off = from + (blocksize *(i + skipblocks));
+				r_io_read_at (core->io, off, p, blocksize);
+				ptr[i] = (ut8) (255 * cmd_print_entropy (core, p, blocksize));
+			}
+			free (p);
+			print_bars = true;
 		}
-		p = malloc (blocksize);
-		if (!p) {
-			R_FREE (ptr);
-			goto beach;
-		}
-		for (i = 0; i < nblocks; i++) {
-			ut64 off = from + (blocksize *(i + skipblocks));
-			r_io_read_at (core->io, off, p, blocksize);
-			ptr[i] = (ut8) (255 * cmd_print_entropy (core, p, blocksize));
-		}
-		free (p);
-		print_bars = true;
-	}
-	break;
+		break;
 	case '0': // 0x00 bytes
 	case 'F': // 0xff bytes
 	case 'p': // printable chars
@@ -5332,7 +5288,7 @@ static void cmd_print_bars(RCore *core, const char *input) {
 		}
 		int len = 0;
 		for (i = 0; i < nblocks; i++) {
-			ut64 off = from + blocksize *(i + skipblocks);
+			ut64 off = from + blocksize * (i + skipblocks);
 			r_io_read_at (core->io, off, p, blocksize);
 			for (j = k = 0; j < blocksize; j++) {
 				switch (mode) {
@@ -5403,7 +5359,6 @@ static void cmd_print_bars(RCore *core, const char *input) {
 				pj_kn (pj, "size", totalsize);
 				pj_k (pj, "entropy");
 				pj_a (pj);
-
 				for (i = 0; i < nblocks; i++) {
 					ut8 ep = ptr[i];
 					ut64 off = blocksize * i;
@@ -7777,6 +7732,9 @@ static int cmd_print(void *data, const char *input) {
 			if (!r_core_block_size (core, l)) {
 				R_LOG_ERROR ("This block size is too big. Did you mean 'p%c @ %s' instead?", *input, input + 2);
 				goto beach;
+			}
+			if (!myblock) {
+				block = core->block;
 			}
 		}
 	}

@@ -1276,42 +1276,6 @@ static bool listOpDescriptions(void *_core, const char *k, const char *v) {
 	return true;
 }
 
-/* better aac for windows-x86-32 */
-#define JAYRO_03 0
-
-#if JAYRO_03
-
-static bool anal_is_bad_call(RCore *core, ut64 from, ut64 to, ut64 addr, ut8 *buf, int bufi) {
-	ut64 align = R_ABS (addr % PE_ALIGN);
-	ut32 call_bytes;
-
-	// XXX this is x86 specific
-	if (align == 0) {
-		call_bytes = (ut32)((ut8*)buf)[bufi + 3] << 24;
-		call_bytes |= (ut32)((ut8*)buf)[bufi + 2] << 16;
-		call_bytes |= (ut32)((ut8*)buf)[bufi + 1] << 8;
-		call_bytes |= (ut32)((ut8*)buf)[bufi];
-	} else {
-		call_bytes = (ut32)((ut8*)buf)[bufi - align + 3] << 24;
-		call_bytes |= (ut32)((ut8*)buf)[bufi - align + 2] << 16;
-		call_bytes |= (ut32)((ut8*)buf)[bufi - align + 1] << 8;
-		call_bytes |= (ut32)((ut8*)buf)[bufi - align];
-	}
-	if (call_bytes >= from && call_bytes <= to) {
-		return true;
-	}
-	call_bytes = (ut32)((ut8*)buf)[bufi + 4] << 24;
-	call_bytes |= (ut32)((ut8*)buf)[bufi + 3] << 16;
-	call_bytes |= (ut32)((ut8*)buf)[bufi + 2] << 8;
-	call_bytes |= (ut32)((ut8*)buf)[bufi + 1];
-	call_bytes += addr + 5;
-	if (call_bytes >= from && call_bytes <= to) {
-		return false;
-	}
-	return false;
-}
-#endif
-
 static ut64 faddr(RCore *core, ut64 addr, bool *nr) {
 	RList *fcns = r_anal_get_functions_in (core->anal, addr);
 	if (fcns && r_list_length (fcns) > 0) {
@@ -1340,17 +1304,6 @@ static void __add_vars_sdb(RCore *core, RAnalFunction *fcn) {
 	RList *all_vars = cache.rvars;
 	r_list_join (all_vars, cache.bvars);
 	r_list_join (all_vars, cache.svars);
-#if 0
-	r_list_foreach (all_vars, iter, var) {
-		if (var->isarg) {
-			arg_count++;
-		}
-	}
-	int old_arg_count = r_num_get (NULL, args);
-	if (old_arg_count >= arg_count) {
-		return;
-	}
-#endif
 	r_list_foreach (all_vars, iter, var) {
 		if (var->isarg) {
 			char *k = r_str_newf ("func.%s.arg.%d", fcn->name, (int)arg_count);
@@ -1375,13 +1328,6 @@ static void __add_vars_sdb(RCore *core, RAnalFunction *fcn) {
 				if (var->name && !strstr (var->name, "arg_")) {
 					o = NULL;
 				}
-#if 0
-				if (name != var->name) {
-					o = NULL;
-				} else {
-					type = strdup (var->type);
-				}
-#endif
 				char *v = comma? strdup (o): r_str_newf ("%s,%s", type, name);
 				/// eprintf("arg (%s) %s -- %s%c", k, v, var->name, 10);
 				char *s = strdup (name);
@@ -1447,8 +1393,7 @@ static bool cmd_anal_aaft(RCore *core) {
 	ut8 *saved_arena = r_reg_arena_peek (core->anal->reg, &saved_arena_size);
 	// Iterating Reverse so that we get function in top-bottom call order
 	r_list_foreach_prev (core->anal->fcns, it, fcn) {
-		int ret = r_core_seek (core, fcn->addr, true);
-		if (!ret) {
+		if (!r_core_seek (core, fcn->addr, true)) {
 			continue;
 		}
 		r_reg_arena_poke (core->anal->reg, saved_arena, saved_arena_size);
@@ -10154,7 +10099,12 @@ static void _anal_calls(RCore *core, ut64 addr, ut64 addr_end, bool printCommand
 			bufi = 0;
 		}
 		if (!bufi) {
-			(void)r_io_read_at (core->io, addr, buf, bsz);
+			if (!r_io_read_at (core->io, addr, buf, bsz)) {
+				break;
+			}
+			if (!r_io_is_valid_offset (core->io, addr, R_PERM_X | R_PERM_R)) {
+				break;
+			}
 		}
 		if (!memcmp (buf, block0, bsz) || !memcmp (buf, block1, bsz)) {
 			addr += bsz;
@@ -10191,18 +10141,12 @@ static void _anal_calls(RCore *core, ut64 addr, ut64 addr_end, bool printCommand
 				}
 				if (isValidCall) {
 					ut8 zbuf[4] = {0};
-					r_io_read_at (core->io, op.jump, zbuf, 4);
+					if (!r_io_read_at (core->io, op.jump, zbuf, 4)) {
+						break;
+					}
 					isValidCall = memcmp (zbuf, "\x00\x00\x00\x00", 4);
 				}
 				if (isValidCall) {
-#if JAYRO_03
-					if (!anal_is_bad_call (core, from, to, addr, buf, bufi)) {
-						fcn = r_anal_get_fcn_in (core->anal, op.jump, R_ANAL_FCN_TYPE_ROOT);
-						if (!fcn) {
-							r_core_anal_fcn (core, op.jump, addr, R_ANAL_REF_TYPE_CALL, depth - 1);
-						}
-					}
-#else
 					if (printCommands) {
 						r_cons_printf (core->cons, "ax 0x%08" PFMT64x " 0x%08" PFMT64x "\n", op.jump, addr);
 						r_cons_printf (core->cons, "af @ 0x%08" PFMT64x"\n", op.jump);
@@ -10213,7 +10157,6 @@ static void _anal_calls(RCore *core, ut64 addr, ut64 addr_end, bool printCommand
 							r_core_anal_fcn (core, op.jump, addr, R_ANAL_REF_TYPE_CALL, depth - 1);
 						}
 					}
-#endif
 				}
 			}
 			switch (op.type) {
@@ -10240,6 +10183,7 @@ static void _anal_calls(RCore *core, ut64 addr, ut64 addr_end, bool printCommand
 		bufi += addrbytes * op.size;
 		r_anal_op_fini (&op);
 	}
+	r_anal_op_fini (&op);
 	r_cons_break_pop (core->cons);
 	free (buf);
 	free (block0);
@@ -14473,8 +14417,14 @@ static void cmd_aaa(RCore *core, const char *input) {
 		r_core_anal_propagate_noreturn (core, UT64_MAX);
 		r_core_task_yield (&core->tasks);
 
-		// apply dwarf function information
+		// Ensure DWARF metadata is loaded before integration.
 		Sdb *dwarf_sdb = sdb_ns (core->anal->sdb, "dwarf", 0);
+		if (!dwarf_sdb || sdb_isempty (dwarf_sdb)) {
+			int io_va = r_config_get_b (core->config, "io.va");
+			(void)r_core_bin_info (core, R_CORE_BIN_ACC_ADDRLINE, NULL, R_MODE_SET, io_va, NULL, NULL);
+			dwarf_sdb = sdb_ns (core->anal->sdb, "dwarf", 0);
+		}
+		// apply dwarf function information
 		if (dwarf_sdb) {
 			logline (core, 95, "Integrate dwarf function information");
 			r_anal_dwarf_integrate_functions (core->anal, core->flags, dwarf_sdb);
@@ -14489,8 +14439,8 @@ static void cmd_aaa(RCore *core, const char *input) {
 				(void)r_core_search_preludes (core, false); // "aap"
 				r_core_task_yield (&core->tasks);
 			}
-			logline (core, 96, "Enable anal.types.constraint for experimental type propagation");
-			r_config_set_b (core->config, "anal.types.constraint", true);
+			logline (core, 96, "Enable types.constraint for experimental type propagation");
+			r_config_set_b (core->config, "types.constraint", true);
 			// Plugin post-analysis hooks (for advanced analysis like taint, symbolic)
 			logline (core, 97, "Running plugin post-analysis hooks");
 			r_anal_plugin_action (core->anal, R_ANAL_PLUGIN_ACTION_POST_ANALYSIS, NULL);

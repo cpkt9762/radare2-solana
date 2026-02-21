@@ -444,11 +444,16 @@ static void _print_strings(RCore *core, RList *list, PJ *pj, int mode, int va, u
 				}
 			}
 			free (str);
-		} else if (IS_MODE_SIMPLE (mode)) {
+		} else if (IS_MODE_SIMPLE (mode) && !IS_MODE_JSON (mode)) {
 			r_cons_printf (core->cons, "0x%" PFMT64x " %d %d %s\n", vaddr,
 				string->size, string->length, string->string);
 		} else if (IS_MODE_SIMPLEST (mode)) {
 			r_cons_println (core->cons, string->string);
+		} else if (IS_MODE_JSON (mode) && IS_MODE_SIMPLE (mode)) {
+			pj_o (pj);
+			pj_kn (pj, "vaddr", vaddr);
+			pj_ks (pj, "string", string->string);
+			pj_end (pj);
 		} else if (IS_MODE_JSON (mode)) {
 			int *block_list;
 			pj_o (pj);
@@ -459,7 +464,6 @@ static void _print_strings(RCore *core, RList *list, PJ *pj, int mode, int va, u
 			pj_kn (pj, "length", string->length);
 			pj_ks (pj, "section", section_name);
 			pj_ks (pj, "type", type_string);
-			// data itself may be encoded so use pj_ks
 			pj_ks (pj, "string", string->string);
 
 			switch (string->type) {
@@ -1366,6 +1370,15 @@ R_API bool r_core_pdb_info(RCore *core, const char *file, PJ *pj, int mode) {
 	pdb.print_gvars (&pdb, baddr, pj, fmt_mode);
 	// Save compound types into SDB
 	r_parse_pdb_types (core->anal, &pdb);
+	char *decls = r_bin_get_types (core->bin);
+	if (decls) {
+		char *errmsg = NULL;
+		if (!r_anal_import_c_decls (core->anal, decls, &errmsg) && errmsg) {
+			R_LOG_DEBUG ("PDB decl import failed: %s", errmsg);
+		}
+		free (errmsg);
+		free (decls);
+	}
 	pdb.finish_pdb_parse (&pdb);
 	if (jsonmode) {
 		pj_end (pj);
@@ -2678,9 +2691,14 @@ static void select_flag_space(RCore *core, RBinSymbol *symbol) {
 
 static void set_symbol_arch(RCore *core, RBinInfo *info, RBinSymbol *symbol) {
 	ut64 addr = symbol->vaddr;
-	// Only set hints for mapped addresses
-	// if (r_io_map_get_at (core->io, addr)) {
-	const char *arch = (symbol->lang == R_BIN_LANG_CIL)? "cil": info->arch;
+	const char *arch = NULL;
+	if (symbol->lang == R_BIN_LANG_CIL) {
+		arch = "cil";
+	} else if (symbol->is_imported && info->machine) {
+		if (strstr (info->machine, "386") || strstr (info->machine, "AMD64")) {
+			arch = "x86";
+		}
+	}
 	if (arch) {
 		r_anal_hint_set_arch (core->anal, addr, arch);
 	}
@@ -3034,9 +3052,25 @@ static bool bin_symbols(RCore *core, PJ *pj, int mode, ut64 laddr, int va, ut64 
 				handle_arm_entry (core, entry, info, va);
 			}
 		}
-	} else if (is_dotnet) {
-		r_list_foreach (entries, iter, entry) {
-			r_anal_hint_set_arch (core->anal, entry->vaddr, info->arch);
+	} else if (is_dotnet && info->machine) {
+		const char *native_arch = NULL;
+		if (strstr (info->machine, "386") || strstr (info->machine, "AMD64")) {
+			native_arch = "x86";
+		}
+		if (native_arch) {
+			r_list_foreach (entries, iter, entry) {
+				bool is_cil_entry = false;
+				RBinSymbol *sym;
+				R_VEC_FOREACH (symbols, sym) {
+					if (sym->vaddr == entry->vaddr && sym->lang == R_BIN_LANG_CIL) {
+						is_cil_entry = true;
+						break;
+					}
+				}
+				if (!is_cil_entry) {
+					r_anal_hint_set_arch (core->anal, entry->vaddr, native_arch);
+				}
+			}
 		}
 	}
 	if (IS_MODE_JSON (mode)) {
@@ -3200,8 +3234,9 @@ static void add_section(RCore *core, RBinSection *sec, ut64 addr, int fd) {
 		return;
 	}
 
-	if (!r_io_desc_get (core->io, fd) || UT64_ADD_OVFCHK (sec->size, sec->paddr) ||
-		UT64_ADD_OVFCHK (sec->size, addr) || !sec->vsize) {
+	ut64 tmp;
+	if (!r_io_desc_get (core->io, fd) || r_add_overflow_ut64 (sec->size, sec->paddr, &tmp) ||
+		r_add_overflow_ut64 (sec->size, addr, &tmp) || !sec->vsize) {
 		return;
 	}
 

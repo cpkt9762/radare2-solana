@@ -695,6 +695,12 @@ typedef enum {
 #define R_SYS_OS "unknown"
 #endif
 
+#if ((R_SYS_BITS & 64) || (R_SYS_BITS & (64 << R_SYS_BITS_SIZE)))
+#define R_SYS_ARCHOSBITS R_SYS_OS "-" R_SYS_ARCH "_64"
+#else
+#define R_SYS_ARCHOSBITS R_SYS_OS "-" R_SYS_ARCH "_32"
+#endif
+
 #ifdef __cplusplus
 }
 #endif
@@ -750,7 +756,7 @@ static inline void r_run_call10(void *fcn, void *arg1, void *arg2, void *arg3, v
 }
 
 #ifndef container_of
-#define container_of(ptr, type, member) (ptr? ((type *)((char *)(ptr) - r_offsetof(type, member))): NULL)
+#define container_of(ptr, type, member) ((ptr)? ((type *)(void *)((char *)(ptr) - r_offsetof(type, member))): NULL)
 #endif
 
 #endif // R2_TYPES_H

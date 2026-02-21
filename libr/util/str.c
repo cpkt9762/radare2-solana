@@ -1,4 +1,4 @@
-/* radare - LGPL - Copyright 2007-2025 - pancake */
+/* radare - LGPL - Copyright 2007-2026 - pancake */
 
 #include <limits.h>
 #include <r_bin.h>
@@ -1055,7 +1055,7 @@ R_API R_MUSTUSE char *r_str_replace_icase(char *str, const char *key, const char
 			tmp_val_replaced = r_str_replace_icase (tmp_val, key, str_case, 0, 0);
 			free (str_case);
 			if (!tmp_val_replaced) {
-				free (tmp_val);
+				// tmp_val is already freed by r_str_replace_icase on failure
 				return NULL;
 			}
 			tmp_val = tmp_val_replaced;
@@ -1548,7 +1548,7 @@ static char *r_str_escape_utf(const char *buf, int buf_size, RStrEnc enc, bool s
 		if (show_asciidot && !IS_PRINTABLE (ch)) {
 			*q++ = '.';
 		} else if (ch_bytes > 1) {
-			if (keep_printable) {
+			if (keep_printable && r_isprint (ch)) {
 				q += r_utf8_encode ((ut8 *)q, ch);
 			} else {
 				*q++ = '\\';
@@ -1740,10 +1740,10 @@ R_API char *r_str_encoded_json(const char *buf, int buf_size, int encoding) {
 		size_t i = 0;
 		size_t increment = encoding == PJ_ENCODING_STR_ARRAY? 4: 2;
 
-		if (!SZT_MUL_OVFCHK (((buf_sz * increment) + 1), SZT_MAX)) {
+		size_t new_sz;
+		if (r_mul_overflow (buf_sz, increment, &new_sz) || r_add_overflow (new_sz, (size_t)1, &new_sz)) {
 			return NULL;
 		}
-		size_t new_sz = (buf_sz * increment) + 1;
 
 		encoded_str = malloc (new_sz);
 		if (!encoded_str) {
@@ -4150,9 +4150,8 @@ R_API char *r_str_version(const char *program) {
 #if WITH_GPL
 	gplstr = " gpl";
 #endif
-	char *s = r_str_newf ("%s " R2_VERSION " +%d abi:%d @ " R_SYS_OS "-" R_SYS_ARCH "-%d\n",
-		program, R2_VERSION_COMMIT, R2_ABIVERSION,
-		(R_SYS_BITS_CHECK (R_SYS_BITS, 64))? 64: 32);
+	char *s = r_str_newf ("%s " R2_VERSION " +%d abi:%d @ " R_SYS_ARCHOSBITS "\n",
+		program, R2_VERSION_COMMIT, R2_ABIVERSION);
 	int csv = R2_CSVERSION;
 	s = r_str_appendf (s, "birth: git.%s " R2_BIRTH "\n",
 		*R2_GITTAP? R2_GITTAP: "");
@@ -4436,4 +4435,52 @@ R_API char *r_str_md2txt(const char *page, bool usecolor) {
 		b++;
 	}
 	return r_strbuf_drain (sb);
+}
+
+R_API char *r_str_camel_to_snake(const char *camel) {
+	R_RETURN_VAL_IF_FAIL (camel, NULL);
+	size_t len = strlen (camel);
+	char *snake = malloc (len * 2 + 1);
+	if (!snake) {
+		return NULL;
+	}
+	size_t i, j = 0;
+	snake[j++] = tolower ((int)camel[0] & 0xff);
+	for (i = 1; camel[i]; i++) {
+		char c = camel[i];
+		if (isupper ((int)c & 0xff)) {
+			if (!isupper ((int)camel[i - 1] & 0xff)
+				|| (camel[i + 1] && islower ((int)camel[i + 1] & 0xff))) {
+				snake[j++] = '_';
+			}
+		}
+		snake[j++] = tolower ((int)c & 0xff);
+	}
+	snake[j] = '\0';
+	return snake;
+}
+
+R_API char *r_str_snake_to_camel(const char *snake) {
+	R_RETURN_VAL_IF_FAIL (snake, NULL);
+	size_t len = strlen (snake);
+	char *camel = malloc (len + 1);
+	if (!camel) {
+		return NULL;
+	}
+	size_t i, j = 0;
+	bool cap_next = true;
+	for (i = 0; snake[i]; i++) {
+		if (snake[i] == '_') {
+			cap_next = true;
+		} else {
+			char c = snake[i];
+			if (cap_next && islower ((int)c & 0xff)) {
+				c = toupper ((int)c & 0xff);
+			}
+			camel[j++] = c;
+			cap_next = false;
+		}
+	}
+	camel[j] = '\0';
+	return camel;
 }

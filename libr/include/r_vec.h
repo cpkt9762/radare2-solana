@@ -149,6 +149,27 @@ extern "C" {
 #define R_MAYBE_UNUSED __attribute__((unused))
 #endif
 
+// Overflow-safe realloc wrapper (like reallocarray)
+static inline void *r_vec_realloc(void *ptr, size_t nmemb, size_t size) {
+	size_t total;
+	if (r_mul_overflow (nmemb, size, &total)) {
+		return NULL;
+	}
+	return realloc (ptr, total);
+}
+
+// Overflow-safe capacity growth (returns 0 on overflow)
+static inline size_t r_vec_grow(size_t capacity) {
+	if (capacity == 0) {
+		return 8;
+	}
+	size_t new_capacity;
+	if (r_mul_overflow (capacity, (size_t)2, &new_capacity)) {
+		return 0;
+	}
+	return new_capacity;
+}
+
 // Hack / Helper macro for conditional code generation.
 #define R_MAYBE_GENERATE(condition, code) R_MAYBE_GENERATE##condition(code)
 #define R_MAYBE_GENERATE1(code) code
@@ -278,7 +299,11 @@ extern "C" {
 	static inline R_MAYBE_UNUSED R_MUSTUSE vec_type *R_VEC_FUNC(vec_type, clone)(const vec_type *vec) { \
 		R_RETURN_VAL_IF_FAIL (vec, NULL); \
 		const size_t capacity = R_VEC_CAPACITY (vec); \
-		type *buf = (type *)malloc (capacity * sizeof (type)); \
+		size_t alloc_size; \
+		if (r_mul_overflow (capacity, sizeof (type), &alloc_size)) { \
+			return NULL; \
+		} \
+		type *buf = (type *)malloc (alloc_size); \
 		if (R_LIKELY (buf)) { \
 			vec_type *cloned_vec = (vec_type *)malloc (sizeof (vec_type)); \
 			if (R_LIKELY (cloned_vec)) { \
@@ -297,7 +322,7 @@ extern "C" {
 		R_RETURN_VAL_IF_FAIL (vec, false); \
 		if (new_capacity > R_VEC_CAPACITY (vec)) { \
 			const size_t num_elems = R_VEC_FUNC (vec_type, length) (vec); \
-			type *buf = (type *)realloc (vec->_start, new_capacity * sizeof (type)); \
+			type *buf = (type *)r_vec_realloc (vec->_start, new_capacity, sizeof (type)); \
 			const bool is_success = buf != NULL; \
 			if (R_LIKELY (is_success)) { \
 				vec->_start = buf; \
@@ -317,7 +342,7 @@ extern "C" {
 				free (vec->_start); \
 				memset (vec, 0, sizeof (vec_type)); \
 			} else { \
-				type *buf = (type *)realloc (vec->_start, num_elems * sizeof (type)); \
+				type *buf = (type *)r_vec_realloc (vec->_start, num_elems, sizeof (type)); \
 				if (R_LIKELY (buf)) { \
 					vec->_start = buf; \
 					vec->_end = buf + num_elems; \
@@ -331,8 +356,8 @@ extern "C" {
 		const size_t num_elems = R_VEC_FUNC(vec_type, length) (vec); \
 		const size_t capacity = R_VEC_CAPACITY (vec); \
 		if (R_UNLIKELY (num_elems == capacity)) { \
-			const size_t new_capacity = capacity == 0 ? 8 : capacity * 2; \
-			if (!R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
+			const size_t new_capacity = r_vec_grow (capacity); \
+			if (!new_capacity || !R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
 				return; \
 			} \
 		} \
@@ -344,8 +369,8 @@ extern "C" {
 		const size_t num_elems = R_VEC_FUNC(vec_type, length) (vec); \
 		const size_t capacity = R_VEC_CAPACITY (vec); \
 		if (R_UNLIKELY (num_elems == capacity)) { \
-			const size_t new_capacity = capacity == 0 ? 8 : capacity * 2; \
-			if (!R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
+			const size_t new_capacity = r_vec_grow (capacity); \
+			if (!new_capacity || !R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
 				return NULL; \
 			} \
 		} \
@@ -359,8 +384,8 @@ extern "C" {
 		const size_t num_elems = R_VEC_FUNC(vec_type, length) (vec); \
 		const size_t capacity = R_VEC_CAPACITY (vec); \
 		if (R_UNLIKELY (num_elems == capacity)) { \
-			const size_t new_capacity = capacity == 0 ? 8 : capacity * 2; \
-			if (!R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
+			const size_t new_capacity = r_vec_grow (capacity); \
+			if (!new_capacity || !R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
 				return; \
 			} \
 		} \
@@ -373,8 +398,8 @@ extern "C" {
 		const size_t num_elems = R_VEC_FUNC(vec_type, length) (vec); \
 		const size_t capacity = R_VEC_CAPACITY (vec); \
 		if (R_UNLIKELY (num_elems == capacity)) { \
-			const size_t new_capacity = capacity == 0 ? 8 : capacity * 2; \
-			if (!R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
+			const size_t new_capacity = r_vec_grow (capacity); \
+			if (!new_capacity || !R_VEC_FUNC(vec_type, reserve) (vec, new_capacity)) { \
 				return NULL; \
 			} \
 		} \

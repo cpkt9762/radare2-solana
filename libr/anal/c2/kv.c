@@ -24,6 +24,7 @@ typedef struct {
 	AttrList attrs;
 	KVCToken s;
 	const char *error;
+	char *error_msg;
 	TypedefEntry tdefs[64];
 	size_t tdef_count;
 	int struct_pack;
@@ -34,6 +35,25 @@ typedef bool(*KVCParserCallback)(KVCParser *, const char *);
 static size_t kvctoken_len(KVCToken t) {
 	R_RETURN_VAL_IF_FAIL (t.a <= t.b, 0);
 	return t.b - t.a;
+}
+
+static void collapse_whitespace(char *s) {
+	r_str_trim (s);
+	char *d = s;
+	bool in_space = false;
+	while (*s) {
+		if (isspace ((unsigned char)*s)) {
+			if (!in_space) {
+				*d++ = ' ';
+				in_space = true;
+			}
+		} else {
+			*d++ = *s;
+			in_space = false;
+		}
+		s++;
+	}
+	*d = 0;
 }
 
 static char *kvctoken_tostring(KVCToken t) {
@@ -90,7 +110,8 @@ static const char kvc_peek(KVCParser *kvc, int delta) { // rename to peek_at
 }
 
 static void kvc_error(KVCParser *kvc, const char *msg) {
-	R_LOG_ERROR ("Parsing problem at line %d: %s", kvc->line, msg);
+	free (kvc->error_msg);
+	kvc->error_msg = r_str_newf ("at line %d: %s", kvc->line, msg);
 	kvc->error = msg;
 	kvc->s.a = kvc->s.b;
 }
@@ -150,6 +171,12 @@ static const char *kvc_find(KVCParser *kvc, const char *needle) {
 
 static inline void kvc_skipn(KVCParser *kvc, size_t amount) {
 	if (amount <= kvctoken_len (kvc->s)) {
+		size_t i;
+		for (i = 0; i < amount; i++) {
+			if (kvc->s.a[i] == '\n') {
+				kvc->line++;
+			}
+		}
 		kvc->s.a += amount;
 	} else {
 		// should not reach this, implies a bug somewhere else
@@ -164,7 +191,7 @@ static const char *scan_to_semicolon(KVCParser *kvc, bool allow_parens) {
 			return kvc->s.a;
 		}
 		if (!isalnum (c) && !isspace (c) && c != '_' && c != '[' && c != ']' && c != '*') {
-			if (!allow_parens || (c != ',' && c != '(' && c != ')')) {
+			if (!allow_parens || (c != ',' && c != '(' && c != ')' && c != '.')) {
 				return NULL;
 			}
 		}
@@ -374,6 +401,11 @@ static void kvctoken_typename(KVCToken *fun_rtyp, KVCToken *fun_name) {
 	fun_rtyp->b = fun_name->b;
 	kvctoken_trim (fun_rtyp);
 	kvctoken_trim (fun_name);
+	if (fun_rtyp->a >= fun_rtyp->b) {
+		// empty token after trimming, nothing to split
+		fun_name->a = fun_rtyp->a;
+		return;
+	}
 	const bool accept_dots_in_function_names = true;
 	const char *p = fun_rtyp->b - 1;
 	while (p >= fun_rtyp->a) {
@@ -1084,7 +1116,7 @@ static bool parse_typedef(KVCParser *kvc, const char *unused) {
 					if (args_end > args_open) {
 						KVCToken args_tok = { .a = args_open + 1, .b = args_end };
 						args_str = kvctoken_tostring (args_tok);
-						r_str_trim (args_str);
+						collapse_whitespace (args_str);
 					}
 				}
 				char *fulltype = r_str_newf ("%s * (%s)", rtype, args_str? args_str: "");
@@ -1157,8 +1189,15 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 	parse_c_attributes (kvc);
 	skip_spaces (kvc);
 	const char p0 = kvc_peek (kvc, 0);
+	if (p0 == ';') {
+		// forward declaration: struct Foo;
+		kvc_getch (kvc);
+		return true;
+	}
 	if (p0 != '{') {
-		R_LOG_ERROR ("Expected { after name in struct");
+		char *sn = kvctoken_tostring (struct_name);
+		R_LOG_ERROR ("Expected { after '%s' at line %d in struct", sn, kvc->line);
+		free (sn);
 		return false;
 	}
 	RStrBuf *args_sb = r_strbuf_new ("");
@@ -1298,7 +1337,7 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 						args_end--;
 					}
 					args = r_str_ndup (args_start + 1, args_end - args_start - 1);
-					r_str_trim (args);
+					collapse_whitespace (args);
 				}
 				// build full type string
 				char *fulltype = r_str_newf ("%s * (%s)", rtype, args? args: "");
@@ -1358,7 +1397,7 @@ static bool parse_struct(KVCParser *kvc, const char *type) {
 							const char *args_close = strrchr (tdef, ')');
 							if (args_close && args_close > args_open) {
 								args_str = r_str_ndup (args_open + 1, args_close - args_open - 1);
-								r_str_trim (args_str);
+								collapse_whitespace (args_str);
 							}
 						}
 						// For typedef function-pointer types, reference the typedef alias as the field's type
@@ -1469,7 +1508,7 @@ static bool parse_enum(KVCParser *kvc, const char *name) {
 	skip_spaces (kvc);
 	const char p0 = kvc_peek (kvc, 0);
 	if (p0 != '{') {
-		R_LOG_ERROR ("Expected { after name in enum");
+		R_LOG_ERROR ("Expected { after '%s' at line %d in enum", en, kvc->line);
 		free (en);
 		return false;
 	}
@@ -1541,6 +1580,78 @@ static bool parse_enum(KVCParser *kvc, const char *name) {
 	return true;
 }
 
+static int emit_func_signature(KVCParser *kvc, const char *fn, KVCToken fun_parm, bool is_static) {
+	RStrBuf *func_args_sb = r_strbuf_new ("");
+	int arg_idx = 0;
+	if (fun_parm.a < fun_parm.b) {
+		const char *pa = fun_parm.a;
+		const char *pb = fun_parm.b;
+		const char *argp = pa;
+		const char *comma = NULL;
+		do {
+			while (pa < pb && isspace ((unsigned char)*pa)) {
+				pa++;
+			}
+			comma = r_str_nchr (pa, ',', pb - pa);
+			pa = comma? comma: pb;
+			KVCToken arg_type = { argp, pa };
+			KVCToken arg_name = { argp, pa };
+			kvctoken_typename (&arg_type, &arg_name);
+			char *an = kvctoken_tostring (arg_name);
+			char *at = kvctoken_tostring (arg_type);
+			char *full = kvctoken_tostring ((KVCToken){ argp, pa });
+			r_str_trim (full);
+			if (!strcmp (full, "...")) {
+				free (at);
+				at = full;
+				free (an);
+				an = strdup ("varg");
+			} else if (!kvctoken_len (arg_type)) {
+				free (at);
+				at = full;
+				free (an);
+				an = r_str_newf ("arg%d", arg_idx);
+			} else {
+				free (full);
+			}
+			massage_type (&at);
+			if (R_STR_ISEMPTY (an) && strcmp (at, "...") != 0) {
+				free (an);
+				an = r_str_newf ("arg%d", arg_idx);
+			}
+			if (an) {
+				if (R_STR_ISEMPTY (at) && !strcmp (an, "void") && arg_idx == 0) {
+					arg_idx--;
+				} else {
+					r_strbuf_appendf (kvc->sb, "func.%s.arg.%d=%s,%s\n", fn, arg_idx, at, an);
+					r_strbuf_appendf (func_args_sb, "%s%s", arg_idx? ",": "", an);
+				}
+				free (an);
+			}
+			free (at);
+			arg_idx++;
+			pa++;
+			argp = pa;
+		} while (comma);
+	}
+	char *func_args = r_strbuf_drain (func_args_sb);
+	r_strbuf_appendf (kvc->sb, "func.%s.cc=cdecl\n", fn);
+	r_strbuf_appendf (kvc->sb, "func.%s=%s\n", fn, func_args);
+	if (is_static) {
+		r_strbuf_appendf (kvc->sb, "func.%s.@.static=true\n", fn);
+	}
+	free (func_args);
+	return arg_idx;
+}
+
+static void emit_func_decl(KVCParser *kvc, const char *fn, const char *fr, KVCToken fun_parm, bool is_static) {
+	r_strbuf_appendf (kvc->sb, "%s=func\n", fn);
+	apply_attributes (kvc, "func", fn);
+	int arg_idx = emit_func_signature (kvc, fn, fun_parm, is_static);
+	r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", fn, fr);
+	r_strbuf_appendf (kvc->sb, "func.%s.args=%d\n", fn, arg_idx);
+}
+
 static bool parse_function(KVCParser *kvc) {
 	parse_attributes (kvc);
 	bool is_static = false;
@@ -1554,17 +1665,52 @@ static bool parse_function(KVCParser *kvc) {
 	KVCToken fun_name = { 0 };
 	KVCToken fun_rtyp = { 0 };
 	KVCToken fun_parm = { 0 };
+	const char *saved_pos = kvc->s.a;
 	fun_rtyp.a = consume_word (kvc);
 	if (!fun_rtyp.a) {
-		// no need to error here, there's nothing to parse
-		// kvc_error (kvc, "Cannot consume word for function");
 		return false;
 	}
 	fun_rtyp.b = kvc->s.a;
 	fun_name.a = fun_rtyp.a;
+	skip_spaces (kvc);
+	if (kvc_peek (kvc, 0) == '(' && kvc_peek (kvc, 1) == '*') {
+		kvc_skipn (kvc, 2);
+		skip_spaces (kvc);
+		KVCToken fp_name = { .a = consume_word (kvc) };
+		if (!fp_name.a) {
+			kvc->s.a = saved_pos;
+			return false;
+		}
+		fp_name.b = kvc->s.a;
+		skip_spaces (kvc);
+		if (kvc_peek (kvc, 0) != ')') {
+			kvc->s.a = saved_pos;
+			return false;
+		}
+		kvc_getch (kvc);
+		skip_spaces (kvc);
+		if (kvc_peek (kvc, 0) != '(') {
+			kvc->s.a = saved_pos;
+			return false;
+		}
+		kvc_getch (kvc);
+		fun_parm.a = kvc->s.a;
+		if (!skip_until (kvc, ')')) {
+			kvc->s.a = saved_pos;
+			return false;
+		}
+		fun_parm.b = kvc->s.a;
+		kvc_getch (kvc);
+		skip_ws (kvc);
+		char *fn = kvctoken_tostring (fp_name);
+		char *fr = kvctoken_tostring (fun_rtyp);
+		emit_func_decl (kvc, fn, fr, fun_parm, is_static);
+		free (fn);
+		free (fr);
+		return true;
+	}
 	if (!skip_until (kvc, '(')) {
 		kvc_error (kvc, "Cannot find ( in function definition");
-		// r_sys_breakpoint ();
 		return false;
 	}
 	fun_name.b = kvc->s.a;
@@ -1579,76 +1725,7 @@ static bool parse_function(KVCParser *kvc) {
 	skip_ws (kvc);
 	char *fn = kvctoken_tostring (fun_name);
 	char *fr = kvctoken_tostring (fun_rtyp);
-	r_strbuf_appendf (kvc->sb, "%s=func\n", fn);
-	apply_attributes (kvc, "func", fn);
-	RStrBuf *func_args_sb = r_strbuf_new ("");
-	int arg_idx = 0;
-	if (fun_parm.a < fun_parm.b) {
-		const char *pa = fun_parm.a;
-		const char *pb = fun_parm.b;
-		const char *argp = pa;
-		const char *comma = NULL;
-		do {
-			while (pa < pb && isspace ((unsigned char)*pa)) {
-				pa++;
-			}
-			comma = r_str_nchr (pa, ',', pb - pa);
-			pa = comma? comma: pb;
-			if (pa == pb) {
-				// break;
-			}
-			KVCToken arg_type = { argp, pa };
-			KVCToken arg_name = { argp, pa };
-			kvctoken_typename (&arg_type, &arg_name);
-			char *an = kvctoken_tostring (arg_name);
-			char *at = kvctoken_tostring (arg_type);
-			{
-				char *full = kvctoken_tostring ((KVCToken){ argp, pa });
-				r_str_trim (full);
-				if (!strcmp (full, "...")) {
-					// vararg, set name to varg
-					free (at);
-					at = full;
-					free (an);
-					an = strdup ("varg");
-				} else if (!kvctoken_len (arg_type)) {
-					// unnamed type
-					free (at);
-					at = full;
-					free (an);
-					an = r_str_newf ("arg%d", arg_idx);
-				} else {
-					free (full);
-				}
-			}
-			massage_type (&at);
-			if ((!an || !*an) && strcmp (at, "...") != 0) {
-				free (an);
-				an = r_str_newf ("arg%d", arg_idx);
-			}
-			if (R_STR_ISEMPTY (at) && !strcmp (an, "void") && arg_idx == 0) {
-				// TODO: check if its the only arg
-				arg_idx--;
-			} else {
-				r_strbuf_appendf (kvc->sb, "func.%s.arg.%d=%s,%s\n", fn, arg_idx, at, an);
-				r_strbuf_appendf (func_args_sb, "%s%s", arg_idx? ",": "", an);
-			}
-			free (an);
-			free (at);
-			arg_idx++;
-			pa++;
-			argp = pa;
-		} while (comma);
-	}
-	char *func_args = r_strbuf_drain (func_args_sb);
-	r_strbuf_appendf (kvc->sb, "func.%s.cc=%s\n", fn, "cdecl");
-	r_strbuf_appendf (kvc->sb, "func.%s=%s\n", fn, func_args);
-	if (is_static) {
-		r_strbuf_appendf (kvc->sb, "func.%s.@.static=true\n", fn);
-	}
-	r_strbuf_appendf (kvc->sb, "func.%s.ret=%s\n", fn, fr);
-	r_strbuf_appendf (kvc->sb, "func.%s.args=%d\n", fn, arg_idx);
-	free (func_args);
+	emit_func_decl (kvc, fn, fr, fun_parm, is_static);
 	free (fn);
 	free (fr);
 	return true;
@@ -1669,6 +1746,7 @@ static void kvcparser_fini(KVCParser *kvc) {
 	}
 	kvc->tdef_count = 0;
 	r_strbuf_free (kvc->sb);
+	free (kvc->error_msg);
 }
 
 static bool tryparse(KVCParser *kvc, const char *word, const char *type, KVCParserCallback cb) {
@@ -1730,8 +1808,9 @@ R_IPI char *kvc_parse(const char *header_content, char **errmsg) {
 	}
 	char *res = NULL;
 	if (kvc->error && errmsg) {
-		*errmsg = strdup (kvc->error);
-	} else {
+		*errmsg = kvc->error_msg? strdup (kvc->error_msg): strdup (kvc->error);
+	}
+	if (!kvc->error) {
 		res = r_strbuf_drain (kvc->sb);
 		kvc->sb = NULL;
 	}
@@ -1753,7 +1832,12 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	char *result = kvc_parse ((const char *)content, NULL);
+	char *errmsg = NULL;
+	char *result = kvc_parse ((const char *)content, &errmsg);
+	if (errmsg) {
+		R_LOG_ERROR ("Parsing problem %s", errmsg);
+		free (errmsg);
+	}
 	if (result) {
 		printf ("%s\n", result);
 		free (result);

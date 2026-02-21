@@ -2782,7 +2782,6 @@ R_API void r_core_fini(RCore *c) {
 	r_table_free (c->table);
 	R_FREE (c->cmdlog);
 	free (c->lastsearch);
-	free (c->sessionfile);
 	r_list_free (c->cmdqueue);
 	free (c->lastcmd);
 	free (c->stkcmd);
@@ -2801,6 +2800,7 @@ R_API void r_core_fini(RCore *c) {
 	r_list_free (c->watchers);
 	r_list_free (c->scriptstack);
 	r_core_task_scheduler_fini (&c->tasks);
+	free (c->sessionfile);
 	r_lib_free (c->lib);
 	r_event_free (c->ev);
 	if (c->anal->esil) {
@@ -2880,9 +2880,10 @@ static int prompt_flag(RCore *core, char *s, size_t maxlen) {
 	} else {
 		snprintf (s, maxlen, "0x%08" PFMT64x " | %s", core->addr, f->name);
 	}
-	if (strlen (s) > maxlen - sizeof (DOTS)) {
-		s[maxlen - sizeof (DOTS) - 1] = '\0';
-		strcat (s, DOTS);
+	size_t slen = strlen (s);
+	if (slen > maxlen - sizeof (DOTS)) {
+		size_t pos = maxlen - sizeof (DOTS) - 1;
+		memcpy (s + pos, DOTS, sizeof (DOTS));
 	}
 	return true;
 }
@@ -2893,8 +2894,9 @@ static void prompt_sec(RCore *core, char *s, size_t maxlen) {
 	if (bo) {
 		const RBinSection *sec = r_bin_get_section_at (bo, core->addr, true);
 		if (sec) {
-			r_str_ncpy (s, sec->name, maxlen - 2);
-			strcat (s, ":");
+			size_t len = r_str_ncpy (s, sec->name, maxlen - 2);
+			s[len] = ':';
+			s[len + 1] = '\0';
 		}
 	}
 }
@@ -3254,10 +3256,11 @@ reaccept:
 				r_socket_read_block (c, &flg, 1); // flags
 				R_LOG_DEBUG ("open (%d)", cmd);
 				r_socket_read_block (c, &cmd, 1); // len
-				if (UT8_ADD_OVFCHK (cmd, 1)) {
+				ut8 alloc_size;
+				if (r_add_overflow (cmd, (ut8)1, &alloc_size)) {
 					goto out_of_function;
 				}
-				ptr = malloc ((size_t)cmd + 1);
+				ptr = malloc ((size_t)alloc_size);
 				pipefd = -1;
 				if (!ptr) {
 					R_LOG_ERROR ("Cannot malloc in rmt-open len = %d", cmd);
@@ -3280,7 +3283,6 @@ reaccept:
 						}
 						R_LOG_INFO ("(flags: %d) len: %d filename: '%s'", flg, cmd, ptr);
 					} else {
-						pipefd = -1;
 						R_LOG_ERROR ("Cannot open file (%s)", ptr);
 						r_socket_close (c);
 						if (r_config_get_i (core->config, "rap.loop")) {
@@ -3316,12 +3318,13 @@ reaccept:
 					}
 					r_core_block_read (core);
 					/* Prevent size overflow on allocation */
-					if (SZT_ADD_OVFCHK ((size_t)i, 5)) {
+					size_t alloc_size;
+					if (r_add_overflow ((size_t)i, (size_t)5, &alloc_size)) {
 						R_LOG_ERROR ("rap: size overflow for read length %d", i);
 						r_socket_close (c);
 						goto out_of_function;
 					}
-					ptr = malloc ((size_t)i + 5);
+					ptr = malloc (alloc_size);
 					if (!ptr) {
 						R_LOG_ERROR ("rap: cannot allocate %zu bytes for read", (size_t)i + 5);
 						r_socket_close (c);
