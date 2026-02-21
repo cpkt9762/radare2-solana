@@ -1179,7 +1179,9 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 	}
 	case EM_BPF: // CHECK: some older solana programs have set an ehdr.e_machine of EM_BPF
 	case EM_SBPF: {
-		B = bo->user_baddr != UINT64_MAX ? bo->user_baddr : bo->baddr;
+		// sBPF programs load at MM_PROGRAM_START = 0x100000000 by default
+		// User can override with -B flag (user_baddr)
+		B = bo->user_baddr != UINT64_MAX ? bo->user_baddr : 0x100000000ULL;
 		switch (rel->type) {
 		case R_BPF_64_64: { // 64-bit immediate for lddw instructions
 			// Read the current value from the immediate fields (addend)
@@ -1216,6 +1218,8 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				ut64 text_end = text_start + text_size;
 				is_text = (paddr >= text_start && paddr < text_end);
 			}
+			R_LOG_DEBUG ("sBPF R_BPF_64_RELATIVE: paddr=0x%"PFMT64x" text=[0x%"PFMT64x"-0x%"PFMT64x"] is_text=%d B=0x%"PFMT64x,
+				paddr, text_start, text_start + text_size, is_text, B);
 
 			if (is_text) {
 				// In .text: behave like R_BPF_64_64 but ignore symbol and handle addend
@@ -1230,13 +1234,14 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 				}
 				// Apply relocation: B + addend
 				ut64 result = B + addend;
-				// Get the virtual address where this relocation should be written
-				ut64 write_vaddr = rel->rva + B;
+				R_LOG_DEBUG ("sBPF R_BPF_64_RELATIVE .text: addend=0x%"PFMT64x" result=0x%"PFMT64x" rva=0x%"PFMT64x,
+					addend, result, rel->rva);
 				// Write to both immediate fields (lddw instruction)
+				// Use rel->rva directly since r2 memory maps use file offsets, not rebased vaddr
 				r_write_le32 (buf, (ut32)(result & UT32_MAX));
-				iob->overlay_write_at (iob->io, write_vaddr + 4, buf, 4);
+				iob->overlay_write_at (iob->io, rel->rva + 4, buf, 4);
 				r_write_le32 (buf, (ut32)(result >> 32));
-				iob->overlay_write_at (iob->io, write_vaddr + 12, buf, 4);
+				iob->overlay_write_at (iob->io, rel->rva + 12, buf, 4);
 			} else {
 				// Outside .text: Read 32-bit value, add base, write 64-bit result
 				// Read raw bytes and convert to little-endian 32-bit
