@@ -1,5 +1,65 @@
 <a href="https://radare.org/"><img border=0 src="doc/images/r2emoji.png" alt="screenshot" align="left" width="128px"></a>
 
+## radare2-solana: Radare2 with Solana sBPF Support
+
+<br clear="left"/>
+
+> **This is a fork of [radareorg/radare2](https://github.com/radareorg/radare2)** with native Solana sBPF architecture support. It adds a Capstone-based sBPF disassembler plugin and sBPF-aware ELF loader, enabling radare2 to analyze on-chain Solana programs.
+
+### Solana sBPF Features
+
+| Feature | Description |
+|---|---|
+| **sBPF Disassembler** (`sbpf_cs`) | Full sBPF instruction set — `ldxdw`, `stxb`, `call`, `lddw`, branches, ALU ops |
+| **42+ Syscall Names** | `sol_invoke_signed_c`, `sol_log_`, `sol_sha256_hash`, `sol_get_clock_sysvar`, etc. |
+| **sBPF Analysis Plugin** | Control flow analysis, function detection, cross-references |
+| **sBPF ELF Loader** | Auto-detects Solana `.so` binaries (EM_SBF/EM_BPF), handles sBPF relocations |
+| **SLEIGH Definitions** | `sbpf.sdb.txt` instruction semantics for Ghidra decompilation via [r2ghidra-solana](https://github.com/cpkt9762/r2ghidra-solana) |
+
+### Quick Start (Solana)
+
+```bash
+# Install radare2-solana
+git clone https://github.com/cpkt9762/radare2-solana.git
+cd radare2-solana && sys/install.sh
+
+# Dump and analyze a Solana program
+solana program dump <PROGRAM_ID> program.so
+r2 program.so       # sBPF arch is auto-detected
+
+# Inside r2:
+[0x000000e8]> aa     # analyze
+[0x000000e8]> afl    # list functions
+[0x000000e8]> pdf    # disassemble
+```
+
+### Decompilation
+
+For Ghidra-based decompilation with Solana-aware enhancements (named account fields, syscall resolution, Anchor dispatch detection), install [r2ghidra-solana](https://github.com/cpkt9762/r2ghidra-solana):
+
+```bash
+git clone https://github.com/cpkt9762/r2ghidra-solana.git
+cd r2ghidra-solana && ./preconfigure && ./configure && make -j$(nproc) && make install
+```
+
+Then use `pdg` inside radare2 to decompile.
+
+### sBPF Plugin Files
+
+| File | Lines | Description |
+|---|---|---|
+| `libr/arch/p/sbpf_cs/plugin.c` | ~1755 | Capstone-based sBPF disassembler with syscall hash table |
+| `libr/anal/p/anal_sbpf.c` | ~780 | sBPF analysis: control flow, function boundaries |
+| `libr/asm/d/sbpf.sdb.txt` | — | Instruction definitions for SLEIGH |
+| `libr/bin/format/elf/elf.c` | (patched) | sBPF ELF machine type detection |
+| `libr/bin/p/bin_elf.inc.c` | (patched) | sBPF relocation handling |
+
+### Upstream
+
+This fork tracks [radareorg/radare2](https://github.com/radareorg/radare2) closely (only 3 commits ahead). All sBPF changes are isolated in plugin files and minimal ELF loader patches.
+
+---
+
 ## Radare2: Libre Reversing Framework for Unix Geeks
 
 [![Latest packaged version](https://repology.org/badge/latest-versions/radare2.svg)](https://repology.org/project/radare2/versions) [![Tests Status](https://github.com/radareorg/radare2/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/radareorg/radare2/actions/workflows/ci.yml?query=branch%3Amaster) [![build](https://github.com/radareorg/radare2/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/radareorg/radare2/actions/workflows/build.yml?query=branch%3Amaster) [![tcc](https://github.com/radareorg/radare2/actions/workflows/tcc.yml/badge.svg?branch=master)](https://github.com/radareorg/radare2/actions/workflows/tcc.yml)
