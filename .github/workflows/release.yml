@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tarball:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Creating zip and tarball
+      run: sys/tarball.sh
+    - uses: actions/upload-artifact@v6
+      with:
+        name: tarball
+        path: radare2-?.?.?.*
+
+  linux-deb:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Packaging for Debian (amd64)
+      run: |
+        gcc -v
+        sys/debian.sh amd64
+        mv -v dist/debian/*/radare2*.deb .
+    - uses: actions/upload-artifact@v6
+      with:
+        name: linux-deb
+        path: radare2*.deb
+
+  macos-pkg:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - arm64
+          - x86_64
+    runs-on: macos-15-intel
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Packaging
+      env:
+        ARCHFLAGS: '-arch ${{ matrix.arch }}'
+        CC: gcc -arch ${{ matrix.arch }}
+        LDFLAGS: '-headerpad_max_install_names'
+      run: make -C dist/macos
+    - uses: actions/upload-artifact@v6
+      with:
+        path: dist/macos/*.pkg
+        name: macos-pkg-${{ matrix.arch }}
+
+  release:
+    needs: [tarball, linux-deb, macos-pkg]
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+    - name: Extract r2 version
+      shell: bash
+      run: echo "branch=`./configure -qV`" >> $GITHUB_OUTPUT
+      id: r2v
+    - name: Prepare release notes
+      run: ./sys/release-notes.sh | tee ./RELEASE_NOTES.md
+    - name: Download artifacts
+      uses: actions/download-artifact@v7
+      with:
+        path: dist/artifacts
+    - name: Create GitHub release
+      uses: softprops/action-gh-release@v2
+      with:
+        name: radare2-solana ${{ steps.r2v.outputs.branch }}
+        tag_name: ${{ github.ref_name }}
+        body_path: ./RELEASE_NOTES.md
+        draft: false
+        prerelease: false
+        generate_release_notes: false
+        files: |
+          dist/artifacts/tarball/*.tar.xz
+          dist/artifacts/tarball/*.zip
+          dist/artifacts/linux-deb/radare2_*.deb
+          dist/artifacts/linux-deb/radare2-dev_*.deb
+          dist/artifacts/macos-pkg-*/*.pkg

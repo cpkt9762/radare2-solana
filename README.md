@@ -54,6 +54,13 @@ Then use `pdg` inside radare2 to decompile.
 | `libr/bin/format/elf/elf.c` | (patched) | sBPF ELF machine type detection |
 | `libr/bin/p/bin_elf.inc.c` | (patched) | sBPF relocation handling |
 
+### Ecosystem
+
+| Project | Description |
+|---|---|
+| **[r2ghidra-solana](https://github.com/cpkt9762/r2ghidra-solana)** | Ghidra decompiler plugin with 6 Solana-aware analyzers — account field naming, syscall resolution, Anchor dispatch detection. Use `pdg` inside radare2 to decompile. |
+| **[solana-sbpf-rlib](https://github.com/cpkt9762/solana-sbpf-rlib)** | Pre-built `.rlib` archives for common Solana SDK crates (solana-program, spl-token, anchor-lang, etc.). Used by r2ghidra-solana's IDA Signature Factory to generate `.sig` files for function identification in stripped binaries. |
+
 ### Upstream
 
 This fork tracks [radareorg/radare2](https://github.com/radareorg/radare2) closely (only 3 commits ahead). All sBPF changes are isolated in plugin files and minimal ELF loader patches.
