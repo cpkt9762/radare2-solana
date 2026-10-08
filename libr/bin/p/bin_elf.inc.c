@@ -778,6 +778,66 @@ static ut32 murmur3_32(const char* data, ut32 len, ut32 seed) {
 	return hash;
 }
 
+static bool read_elf_symbol_at(ELFOBJ *bo, ut64 offset, Elf_(Sym) *sym) {
+	ut8 raw[sizeof (Elf_(Sym))] = {0};
+	if (r_buf_read_at (bo->b, offset, raw, sizeof (raw)) != sizeof (raw)) {
+		return false;
+	}
+	size_t i = 0;
+#if R_BIN_ELF64
+	sym->st_name = r_read_ble32 (raw + i, bo->endian);
+	i += 4;
+	sym->st_info = raw[i++];
+	sym->st_other = raw[i++];
+	sym->st_shndx = r_read_ble16 (raw + i, bo->endian);
+	i += 2;
+	sym->st_value = r_read_ble64 (raw + i, bo->endian);
+	i += 8;
+	sym->st_size = r_read_ble64 (raw + i, bo->endian);
+#else
+	sym->st_name = r_read_ble32 (raw + i, bo->endian);
+	i += 4;
+	sym->st_value = r_read_ble32 (raw + i, bo->endian);
+	i += 4;
+	sym->st_size = r_read_ble32 (raw + i, bo->endian);
+	i += 4;
+	sym->st_info = raw[i++];
+	sym->st_other = raw[i++];
+	sym->st_shndx = r_read_ble16 (raw + i, bo->endian);
+#endif
+	return true;
+}
+
+static bool read_reloc_symbol(ELFOBJ *bo, ut32 ordinal, Elf_(Sym) *sym) {
+	ut64 table_offset = UT64_MAX;
+	ut64 entry_size = 0;
+	if (bo->dyn_info.dt_symtab != R_BIN_ELF_ADDR_MAX && bo->dyn_info.dt_syment >= sizeof (Elf_(Sym))) {
+		table_offset = Elf_(v2p_new) (bo, bo->dyn_info.dt_symtab);
+		entry_size = bo->dyn_info.dt_syment;
+	}
+	if (table_offset == UT64_MAX && bo->shdr) {
+		size_t i;
+		for (i = 0; i < bo->ehdr.e_shnum; i++) {
+			Elf_(Shdr) *shdr = &bo->shdr[i];
+			if ((shdr->sh_type == SHT_DYNSYM || shdr->sh_type == SHT_SYMTAB)
+				&& shdr->sh_entsize >= sizeof (Elf_(Sym))
+				&& ordinal < shdr->sh_size / shdr->sh_entsize) {
+				table_offset = shdr->sh_offset;
+				entry_size = shdr->sh_entsize;
+				break;
+			}
+		}
+	}
+	ut64 entry_delta;
+	ut64 entry_offset;
+	if (table_offset == UT64_MAX || !entry_size
+		|| !UT64_MUL (&entry_delta, ordinal, entry_size)
+		|| !UT64_ADD (&entry_offset, table_offset, entry_delta)) {
+		return false;
+	}
+	return read_elf_symbol_at (bo, entry_offset, sym);
+}
+
 static RList* relocs(RBinFile *bf) {
 	R_RETURN_VAL_IF_FAIL (bf && bf->bo && bf->bo->bin_obj, NULL);
 	ELFOBJ *eo = bf->bo->bin_obj;
@@ -1262,44 +1322,56 @@ static void _patch_reloc(ELFOBJ *bo, ut16 e_machine, RIOBind *iob, RBinElfReloc 
 		}
 		case R_BPF_64_32: { // 32-bit function/syscall ID for call instruction
 			const char *sym_name = NULL;
-			ut64 sym_addr = 0;
 			if (rel->sym) {
-				// Check imports first
-				if (rel->sym < bo->imports_by_ord_size && bo->imports_by_ord[rel->sym]) {
+				if (rel->sym < bo->symbols_by_ord_size && bo->symbols_by_ord[rel->sym]) {
+					RBinSymbol *symbol = bo->symbols_by_ord[rel->sym];
+					if (symbol->name) {
+						sym_name = r_bin_name_tostring (symbol->name);
+					}
+				} else if (rel->sym < bo->imports_by_ord_size && bo->imports_by_ord[rel->sym]) {
 					RBinImport *import = bo->imports_by_ord[rel->sym];
-					if (import && import->name) {
+					if (import->name) {
 						sym_name = r_bin_name_tostring (import->name);
 					}
 				}
-				// Then check symbols
-				else if (rel->sym < bo->symbols_by_ord_size && bo->symbols_by_ord[rel->sym]) {
-					RBinSymbol *symbol = bo->symbols_by_ord[rel->sym];
-					if (symbol && symbol->name) {
-						sym_name = r_bin_name_tostring (symbol->name);
-						sym_addr = symbol->vaddr;
-					}
-				}
 			}
-			// Check if this is a known Solana syscall
-			if (sym_name && (r_str_startswith (sym_name, "sol_") || !strcmp (sym_name, "abort"))) {
-				// This is a syscall - compute hash
+			Elf_(Sym) symbol = {0};
+			if (!rel->sym || !read_reloc_symbol (bo, rel->sym, &symbol)) {
+				R_LOG_WARN ("sBPF R_BPF_64_32: cannot read symbol %d at 0x%"PFMT64x,
+					rel->sym, rel->rva);
+				break;
+			}
+			if (symbol.st_shndx == SHN_UNDEF) {
+				if (R_STR_ISEMPTY (sym_name)) {
+					R_LOG_WARN ("sBPF R_BPF_64_32: import %d has no name", rel->sym);
+					break;
+				}
 				ut32 hash_value = murmur3_32 (sym_name, strlen (sym_name), 0);
-				R_LOG_DEBUG ("sBPF R_BPF_64_32: syscall '%s' -> hash 0x%08x", sym_name, hash_value);
+				R_LOG_DEBUG ("sBPF R_BPF_64_32: import '%s' shndx=%u -> hash 0x%08x at 0x%"PFMT64x,
+					sym_name, symbol.st_shndx, hash_value, rel->rva + 4);
 				r_write_le32 (buf, hash_value);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
-			} else if (sym_addr > 0) {
-				// This is a regular function call - compute PC-relative offset
-				st64 current_pc = rel->rva / 8;  // Current instruction in units
-				st64 target_pc = sym_addr / 8;   // Target instruction in units
-				st32 offset = (st32)(target_pc - current_pc - 1); // PC-relative offset
-				R_LOG_DEBUG ("sBPF R_BPF_64_32: function '%s' at 0x%"PFMT64x" -> offset %d (0x%x)",
-					sym_name, sym_addr, offset, offset);
-				r_write_le32 (buf, offset);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+				iob->overlay_write_at (iob->io, rel->rva + 4, buf, 4);
 			} else {
-				R_LOG_WARN ("sBPF R_BPF_64_32: symbol '%s' has no address", sym_name);
-				r_write_le32 (buf, 0);
-				iob->overlay_write_at (iob->io, rel->rva + 4 + B, buf, 4);
+				ut64 text_vaddr = Elf_(get_section_addr) (bo, ".text");
+				if (text_vaddr == UT64_MAX || rel->rva < text_vaddr || symbol.st_value < text_vaddr
+					|| (rel->rva - text_vaddr) % 8 || (symbol.st_value - text_vaddr) % 8) {
+					R_LOG_WARN ("sBPF R_BPF_64_32: invalid function '%s' site=0x%"PFMT64x" target=0x%"PFMT64x" text=0x%"PFMT64x,
+						sym_name ? sym_name : "<unnamed>", rel->rva, (ut64)symbol.st_value, text_vaddr);
+					break;
+				}
+				st64 current_pc = (rel->rva - text_vaddr) / 8;
+				st64 target_pc = (symbol.st_value - text_vaddr) / 8;
+				st64 call_offset = target_pc - current_pc - 1;
+				if (call_offset < ST32_MIN || call_offset > ST32_MAX) {
+					R_LOG_WARN ("sBPF R_BPF_64_32: function '%s' offset out of range: %"PFMT64d,
+						sym_name ? sym_name : "<unnamed>", call_offset);
+					break;
+				}
+				R_LOG_DEBUG ("sBPF R_BPF_64_32: function '%s' shndx=%u site_pc=0x%"PFMT64x" target_pc=0x%"PFMT64x" -> offset %"PFMT64d" at 0x%"PFMT64x,
+					sym_name ? sym_name : "<unnamed>", symbol.st_shndx, (ut64)current_pc,
+					(ut64)target_pc, call_offset, rel->rva + 4);
+				r_write_le32 (buf, (ut32)(st32)call_offset);
+				iob->overlay_write_at (iob->io, rel->rva + 4, buf, 4);
 			}
 			break;
 		}
