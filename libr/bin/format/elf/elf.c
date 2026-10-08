@@ -3813,7 +3813,7 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, size_t pos, size_t
 				}
 
 				int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-				ht_uu_insert (eo->rel_cache, reloc->sym, index);
+				ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
 				// For CREL relocations from sections, make sure rva is properly set
 				if (is_bin_etrel (eo)) {
 					// For relocatable files, find target section
@@ -3855,7 +3855,7 @@ static size_t populate_relocs_record_from_section(ELFOBJ *eo, size_t pos, size_t
 				}
 
 				int index = (int)RVecRBinElfReloc_length (&eo->g_relocs) - 1;
-				ht_uu_insert (eo->rel_cache, reloc->sym, index);
+				ht_uu_insert (eo->rel_cache, reloc->sym + 1, index + 1);
 				fix_rva_and_offset (eo, reloc, i);
 				pos++;
 			}
